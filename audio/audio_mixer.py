@@ -4,7 +4,8 @@ import threading
 import librosa
 import numpy as np
 import sounddevice as sd
-
+from .soundtouch_processor import SoundTouchProcessor
+from .eq_processor import EQProcessor
 
 class DualDeckMixer:
 
@@ -28,9 +29,29 @@ class DualDeckMixer:
         self._deck_active = [False, False]
 
         self._trim_gains = [1.0, 1.0]
+                # Limiter
+        self._limiter_ceiling = 0.95
+        self._limiter_release = 0.15
+        self._limiter_gain = 1.0
 
+        self._audio_metrics = {
+            "input_peak": 0.0,
+            "output_peak": 0.0,
+            "input_rms": 0.0,
+            "output_rms": 0.0,
+            "limiter_gain": 1.0
+        }
         self._crossfader = 0.0
+        self._eq_processors = [
+            EQProcessor(sample_rate, channels=2),
+            EQProcessor(sample_rate, channels=2)
+        ]
 
+        self._eq_gains = [
+            {"low": 0.0, "mid": 0.0, "high": 0.0},
+            {"low": 0.0, "mid": 0.0, "high": 0.0}
+        ]
+        
         self._ramp_start = 0.0
         self._ramp_target = 0.0
         self._ramp_total_frames = 0
@@ -57,7 +78,6 @@ class DualDeckMixer:
         deck_index,
         tempo_ratio=1.0
     ):
-
         audio = np.asarray(audio_data, dtype=np.float32)
 
         if audio.size == 0:
@@ -74,11 +94,9 @@ class DualDeckMixer:
 
         # Convert to channels-first format.
         if audio.ndim == 1:
-
             audio = audio[np.newaxis, :]
 
         elif audio.ndim == 2:
-
             if audio.shape[0] > 2 and audio.shape[1] <= 2:
                 audio = audio.T
 
@@ -88,9 +106,8 @@ class DualDeckMixer:
         else:
             raise ValueError("Unsupported audio dimensions.")
 
-        # Resample.
+        # Resampling.
         if original_sr != self.sample_rate:
-
             audio = librosa.resample(
                 audio,
                 orig_sr=original_sr,
@@ -98,42 +115,153 @@ class DualDeckMixer:
                 axis=1
             )
 
-        # Pitch-preserving tempo adjustment.
-        if not np.isclose(tempo_ratio, 1.0):
-
-            processed_channels = []
-
-            for channel in audio:
-
-                processed = librosa.effects.time_stretch(
-                    channel,
-                    rate=tempo_ratio
-                )
-
-                processed_channels.append(processed)
-
-            min_length = min(
-                len(channel)
-                for channel in processed_channels
-            )
-
-            audio = np.stack([
-                channel[:min_length]
-                for channel in processed_channels
-            ])
-
         # Convert mono to stereo.
         if audio.shape[0] == 1:
             audio = np.repeat(audio, 2, axis=0)
 
         # Convert to samples-first format.
-        audio = audio.T
+        audio = np.ascontiguousarray(audio.T, dtype=np.float32)
 
-        return np.ascontiguousarray(
-            audio,
-            dtype=np.float32
+        # Tempo matching.
+        if not np.isclose(tempo_ratio, 1.0):
+            chunk_size = 8192
+            processed_chunks = []
+
+            with SoundTouchProcessor(
+                sample_rate=self.sample_rate,
+                channels=2
+            ) as processor:
+
+                processor.set_tempo_ratio(tempo_ratio)
+
+                if processor.fallback_mode:
+                    print(
+                        f"Deck {deck_index + 1}: "
+                        "SoundTouch unavailable, using Librosa fallback."
+                    )
+                else:
+                    print(
+                        f"Deck {deck_index + 1}: "
+                        "Using SoundTouch."
+                    )
+
+                for start in range(0, len(audio), chunk_size):
+                    chunk = audio[start:start + chunk_size]
+
+                    output = processor.process_chunk(chunk)
+
+                    if len(output) > 0:
+                        processed_chunks.append(output)
+
+                # Flush remaining audio.
+                final_output = processor.flush()
+
+                if len(final_output) > 0:
+                    processed_chunks.append(final_output)
+
+            if not processed_chunks:
+                raise RuntimeError("Tempo processing produced no audio.")
+
+            audio = np.concatenate(processed_chunks, axis=0)
+
+        return np.ascontiguousarray(audio, dtype=np.float32)
+    ##############################################
+    @staticmethod
+    def _calculate_rms(audio, start_sample, window_samples):
+        end_sample = min(
+            start_sample + window_samples,
+            len(audio)
         )
 
+        segment = audio[start_sample:end_sample]
+
+        if len(segment) == 0:
+            return 0.0
+
+        return float(
+            np.sqrt(
+                np.mean(np.square(segment, dtype=np.float64))
+            )
+        )
+
+    def _calculate_loudness_match(
+        self,
+        deck_a,
+        deck_b,
+        transition_sample,
+        position_b,
+        window_seconds=3.0,
+        target_peak=0.70
+        ):
+        window_samples = int(
+            window_seconds * self.sample_rate
+        )
+
+        segment_a = deck_a[
+            transition_sample:transition_sample + window_samples
+        ]
+
+        segment_b = deck_b[
+            position_b:position_b + window_samples
+        ]
+
+        if len(segment_a) == 0 or len(segment_b) == 0:
+            return {
+                "rms_a": 0.0,
+                "rms_b": 0.0,
+                "peak_a": 0.0,
+                "peak_b": 0.0,
+                "gain_a": 1.0,
+                "gain_b": 1.0
+            }
+
+        rms_a = float(
+            np.sqrt(np.mean(np.square(segment_a, dtype=np.float64)))
+        )
+
+        rms_b = float(
+            np.sqrt(np.mean(np.square(segment_b, dtype=np.float64)))
+        )
+
+        peak_a = float(np.max(np.abs(segment_a)))
+        peak_b = float(np.max(np.abs(segment_b)))
+
+        if rms_a < 1e-6 or rms_b < 1e-6:
+            return {
+                "rms_a": rms_a,
+                "rms_b": rms_b,
+                "peak_a": peak_a,
+                "peak_b": peak_b,
+                "gain_a": 1.0,
+                "gain_b": 1.0
+            }
+
+        # Stage Track A.
+        gain_a = min(
+            1.0,
+            target_peak / max(peak_a, 1e-6)
+        )
+
+        # Match Track B's RMS to Track A.
+        desired_gain_b = (rms_a * gain_a) / rms_b
+
+        # Limit Track B's gain using both RMS and peak constraints.
+        peak_limit_b = target_peak / max(peak_b, 1e-6)
+
+        gain_b = min(
+            desired_gain_b,
+            2.0,
+            peak_limit_b
+        )
+
+        return {
+            "rms_a": rms_a,
+            "rms_b": rms_b,
+            "peak_a": peak_a,
+            "peak_b": peak_b,
+            "gain_a": float(gain_a),
+            "gain_b": float(gain_b)
+        }
     # ==========================================
     # PLAY
     # ==========================================
@@ -168,7 +296,8 @@ class DualDeckMixer:
             1,
             ratio_b
         )
-
+        for processor in self._eq_processors:
+            processor.reset()
         # Validate offsets.
         offsets = [start_offset_a, start_offset_b]
 
@@ -221,7 +350,41 @@ class DualDeckMixer:
                 raise ValueError(
                     "Transition time exceeds Track A duration."
                 )
+                # ==========================================
+        # LOUDNESS MATCHING
+        # ==========================================
 
+# ==========================================
+# GAIN STAGING
+# ==========================================
+
+        loudness_info = {
+            "rms_a": 0.0,
+            "rms_b": 0.0,
+            "peak_a": 0.0,
+            "peak_b": 0.0,
+            "gain_a": 1.0,
+            "gain_b": 1.0
+        }
+
+        if transition_sample is not None:
+
+            loudness_info = self._calculate_loudness_match(
+                deck_a=deck_a,
+                deck_b=deck_b,
+                transition_sample=transition_sample,
+                position_b=position_b,
+                window_seconds=3.0,
+                target_peak=0.70
+            )
+
+        print("\n--- GAIN STAGING ---")
+        print(f"Track A RMS: {loudness_info['rms_a']:.5f}")
+        print(f"Track B RMS: {loudness_info['rms_b']:.5f}")
+        print(f"Track A Peak: {loudness_info['peak_a']:.5f}")
+        print(f"Track B Peak: {loudness_info['peak_b']:.5f}")
+        print(f"Track A Gain: {loudness_info['gain_a']:.3f}")
+        print(f"Track B Gain: {loudness_info['gain_b']:.3f}")
         with self._control_lock:
 
             self._decks = [deck_a, deck_b]
@@ -237,7 +400,7 @@ class DualDeckMixer:
 
             self._deck_active = [True, True]
 
-            self._trim_gains = [1.0, 1.0]
+            self._trim_gains = [loudness_info["gain_a"],loudness_info["gain_b"]]
 
             self._crossfader = 0.0
 
@@ -245,7 +408,14 @@ class DualDeckMixer:
             self._ramp_target = 0.0
             self._ramp_total_frames = 0
             self._ramp_progress = 0
+            self._limiter_gain = 1.0
 
+            self._audio_metrics = {
+                "input_peak": 0.0,
+                "output_peak": 0.0,
+                "input_rms": 0.0,
+                "output_rms": 0.0,
+                "limiter_gain": 1.0}
             self._transition_at_sample = transition_sample
             self._transition_duration = crossfade_duration
             self._transition_triggered = False
@@ -430,8 +600,66 @@ class DualDeckMixer:
 
             gain_a *= self._trim_gains[0]
             gain_b *= self._trim_gains[1]
-
+            print(
+            f"\rA: {np.max(gain_a):.3f} | "
+            f"B: {np.max(gain_b):.3f}",
+            end="",
+            flush=True)
             return gain_a, gain_b
+
+    # ==========================================
+    # LIMITER AND AUDIO MONITOR
+    # ==========================================
+
+    def _apply_limiter(self, audio):
+        if audio.size == 0:
+            return
+
+        input_peak = float(np.max(np.abs(audio)))
+
+        input_rms = float(
+            np.sqrt(np.mean(np.square(audio, dtype=np.float64)))
+        )
+
+        if input_peak > self._limiter_ceiling:
+            target_gain = self._limiter_ceiling / input_peak
+        else:
+            target_gain = 1.0
+
+        # Fast attack, gradual release.
+        if target_gain < self._limiter_gain:
+            self._limiter_gain = target_gain
+        else:
+            coefficient = np.exp(
+                -len(audio) /
+                (self.sample_rate * self._limiter_release)
+            )
+
+            self._limiter_gain = (
+                target_gain
+                + (self._limiter_gain - target_gain) * coefficient
+            )
+
+        audio *= self._limiter_gain
+
+        output_peak = float(np.max(np.abs(audio)))
+
+        output_rms = float(
+            np.sqrt(np.mean(np.square(audio, dtype=np.float64)))
+        )
+
+        with self._control_lock:
+            self._audio_metrics = {
+                "input_peak": input_peak,
+                "output_peak": output_peak,
+                "input_rms": input_rms,
+                "output_rms": output_rms,
+                "limiter_gain": self._limiter_gain
+            }
+
+    def get_audio_metrics(self):
+        with self._control_lock:
+            return self._audio_metrics.copy()
 
     # ==========================================
     # SET CROSSFADER
@@ -504,6 +732,7 @@ class DualDeckMixer:
     # AUDIO CALLBACK
     # ==========================================
 
+
     def _audio_callback(
         self,
         outdata,
@@ -528,6 +757,11 @@ class DualDeckMixer:
             started = list(self._deck_started)
             active = list(self._deck_active)
 
+            eq_gains = [
+                self._eq_gains[0].copy(),
+                self._eq_gains[1].copy()
+            ]
+
         for index in range(2):
 
             if not started[index] or not active[index]:
@@ -551,9 +785,20 @@ class DualDeckMixer:
 
             count = min(frames, available)
 
+            # Extract audio chunk.
+            deck_chunk = deck[position:position + count]
+
+            # Apply independent EQ to this deck.
+            processed_chunk = self._eq_processors[index].process(
+                deck_chunk,
+                low_db=eq_gains[index]["low"],
+                mid_db=eq_gains[index]["mid"],
+                high_db=eq_gains[index]["high"])
+
+            # Apply crossfade and trim gains.
             outdata[:count] += (
-                deck[position:position + count]
-                * gains[index][:count, np.newaxis]
+                processed_chunk *
+                gains[index][:count, np.newaxis]
             )
 
             new_position = position + count
@@ -565,8 +810,7 @@ class DualDeckMixer:
                 if new_position >= len(deck):
                     self._deck_active[index] = False
 
-        # Check the transition after updating Track A's position.
-        # Deck B will begin on the next audio callback.
+        # Check scheduled transition.
         self._trigger_scheduled_transition()
 
         with self._control_lock:
@@ -584,11 +828,26 @@ class DualDeckMixer:
             self._finished.set()
             raise sd.CallbackStop
 
-        # Simple peak limiter.
-        peak = np.max(np.abs(outdata))
+        # Measure input audio before limiter.
+        input_peak = float(np.max(np.abs(outdata)))
+        input_rms = float(np.sqrt(np.mean(outdata ** 2))) 
+        # Apply limiter after mixing.
+        # Apply limiter after mixing.
+        self._apply_limiter(outdata)
 
-        if peak > 0.98:
-            outdata *= 0.98 / peak
+        # Measure output audio after limiter.
+        output_peak = float(np.max(np.abs(outdata)))
+        output_rms = float(np.sqrt(np.mean(outdata ** 2)))
+
+        # Update audio metrics.
+        with self._control_lock:
+            self._audio_metrics.update({
+                "input_peak": input_peak,
+                "output_peak": output_peak,
+                "input_rms": input_rms,
+                "output_rms": output_rms
+            })
+
 
     # ==========================================
     # POSITIONS
@@ -602,7 +861,24 @@ class DualDeckMixer:
                 self._positions[i] / self.sample_rate
                 for i in range(2)
             ]
+        ##################################################
+    def set_eq(self, deck_index, low_db=0.0, mid_db=0.0, high_db=0.0):
 
+        if deck_index not in (0, 1):
+            raise ValueError("Invalid deck index.")
+
+        values = [low_db, mid_db, high_db]
+
+        for value in values:
+            if not np.isfinite(value) or not -12 <= value <= 12:
+                raise ValueError("EQ gain must be between -12 and +12 dB.")
+
+        with self._control_lock:
+            self._eq_gains[deck_index] = {
+                "low": float(low_db),
+                "mid": float(mid_db),
+                "high": float(high_db)
+            }
     # ==========================================
     # STATUS
     # ==========================================

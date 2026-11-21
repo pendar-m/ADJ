@@ -74,7 +74,34 @@ class TransitionCandidateSelector:
         }
 
         return penalties.get((trend_a, trend_b), 0.50)
+    @staticmethod
+    def _select_crossfade_duration(
+        energy_difference,
+        trend_penalty,
+        bpm,
+        beats_per_phrase=16
+    ):
+        if bpm <= 0:
+            raise ValueError("BPM must be positive.")
 
+        if energy_difference <= 0.10 and trend_penalty <= 0.25:
+            phrase_count = 4
+
+        elif energy_difference <= 0.20 and trend_penalty < 0.65:
+            phrase_count = 2
+
+        else:
+            phrase_count = 1
+
+        total_beats = beats_per_phrase * phrase_count
+
+        duration = total_beats * 60.0 / bpm
+
+        return {
+            "phrase_count": phrase_count,
+            "bars": phrase_count * 4,
+            "duration": round(duration, 2)
+        }
     @staticmethod
     def _section_penalty(distance_a, distance_b):
         valid = [
@@ -97,11 +124,14 @@ class TransitionCandidateSelector:
         sections_b,
         cue_a,
         cue_b,
-        ratio_b
+        ratio_b,
+        bpm_a,
+        beats_per_phrase=16
     ):
         if ratio_b <= 0:
             raise ValueError("ratio_b must be positive.")
-
+        if bpm_a <= 0:
+            raise ValueError("bpm_a must be positive.")
         candidates = []
 
         for time_a in phrases_a["boundaries"]:
@@ -158,7 +188,12 @@ class TransitionCandidateSelector:
                     trend_a["trend"],
                     trend_b["trend"]
                 )
-
+                crossfade = self._select_crossfade_duration(
+                    energy_difference=energy_penalty,
+                    trend_penalty=trend_penalty,
+                    bpm=bpm_a,
+                    beats_per_phrase=beats_per_phrase
+                )
                 section_penalty = self._section_penalty(
                     distance_a,
                     distance_b
@@ -190,6 +225,9 @@ class TransitionCandidateSelector:
                     "trend_penalty": round(
                         trend_penalty, 3
                     ),
+                    "crossfade_duration": crossfade["duration"],
+                    "crossfade_bars": crossfade["bars"],
+                    "crossfade_phrases": crossfade["phrase_count"],
                     "section_penalty": round(
                         section_penalty, 3
                     ),

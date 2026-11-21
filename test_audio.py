@@ -252,7 +252,9 @@ selection = selector.select(
     sections_b=sections_b,
     cue_a=cue_a,
     cue_b=cue_b,
-    ratio_b=ratio_b
+    ratio_b=ratio_b,
+    bpm_a=bpm_a,
+    beats_per_phrase=16
 )
 
 best = selection["best_candidate"]
@@ -285,18 +287,58 @@ for index, candidate in enumerate(selection["candidates"], start=1):
         f"B: {candidate['source_time_b']:.2f}s | "
         f"Score: {candidate['score']:.4f}"
     )
-
+TEST_MODE = True
+PREVIEW_SECONDS = 10.0
 
 # ==========================================
 # AUDIO PLAYBACK
 # ==========================================
 
+TEST_MODE = True
+PREVIEW_SECONDS = 10.0
+
 print("\nPreparing mixer...")
 
 mixer = DualDeckMixer(sample_rate=sr_a)
+mixer.set_eq(
+    deck_index=0,
+    low_db=6,
+    mid_db=0,
+    high_db=0
+)
 
+mixer.set_eq(
+    deck_index=1,
+    low_db=-6,
+    mid_db=0,
+    high_db=0
+)
 try:
     print("\nStarting playback...")
+
+    if TEST_MODE:
+        start_offset_a = max(
+            0.0,
+            best["source_time_a"] - PREVIEW_SECONDS
+        )
+
+        start_offset_b = max(
+            0.0,
+            best["processed_time_b"] - PREVIEW_SECONDS
+        )
+    else:
+        start_offset_a = 0.0
+        start_offset_b = 0.0
+
+    crossfade_duration = best["crossfade_duration"]
+
+    print("\n========== PLAYBACK CONFIGURATION ==========")
+    print(f"Track A Start: {start_offset_a:.2f}s")
+    print(f"Track B Start: {start_offset_b:.2f}s")
+    print(f"Transition At: {best['source_time_a']:.2f}s")
+    print(f"Crossfade Bars: {best['crossfade_bars']}")
+    print(f"Crossfade Phrases: {best['crossfade_phrases']}")
+    print(f"Crossfade Duration: {crossfade_duration:.2f}s")
 
     mixer.play(
         audio_a=audio_a,
@@ -308,28 +350,51 @@ try:
         ratio_a=1.0,
         ratio_b=ratio_b,
 
-        start_offset_a=0.0,
-        start_offset_b=best["processed_time_b"],
+        start_offset_a=start_offset_a,
+        start_offset_b=start_offset_b,
 
         transition_at=best["source_time_a"],
-        crossfade_duration=CROSSFADE_DURATION
+        crossfade_duration=crossfade_duration
+        
     )
+    print("\n--- MIXER GAIN DEBUG ---")
 
-    print("Track A started.")
+    print("Trim Gains:", mixer._trim_gains)
+
+    print("EQ Gains:", mixer._eq_gains)
+
+    print("Crossfader:", mixer._crossfader)
+    print("\nTrack A started.")
     print("Track B scheduled.")
-    print("Transition at:", best["source_time_a"])
+
+    print("\n========== PLAYBACK MONITOR ==========")
+
+    last_metrics_time = 0.0
 
     while mixer.is_playing():
+
         positions = mixer.get_positions()
+        current_time = time.monotonic()
 
-        print(
-            f"\rDeck A: {positions[0]:.2f}s | "
-            f"Deck B: {positions[1]:.2f}s",
-            end="",
-            flush=True
-        )
+        if current_time - last_metrics_time >= 2.0:
 
-        time.sleep(0.5)
+            metrics = mixer.get_audio_metrics()
+
+            status = (
+                f"Deck A: {positions[0]:.2f}s | "
+                f"Deck B: {positions[1]:.2f}s | "
+                f"Input Peak: {metrics['input_peak']:.4f} | "
+                f"Output Peak: {metrics['output_peak']:.4f} | "
+                f"Input RMS: {metrics['input_rms']:.4f} | "
+                f"Output RMS: {metrics['output_rms']:.4f} | "
+                f"Limiter: {metrics['limiter_gain']:.4f}"
+            )
+
+            print(f"\r{' ' * 180}\r{status}", end="", flush=True)
+
+            last_metrics_time = current_time
+
+        time.sleep(0.1)
 
     print("\n\nPlayback finished.")
 
