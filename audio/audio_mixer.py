@@ -57,6 +57,7 @@ class DualDeckMixer:
         self._ramp_total_frames = 0
         self._ramp_progress = 0
 
+        self._crossfade_start_at_sample = None
         self._transition_at_sample = None
         self._transition_duration = 0.0
         self._transition_triggered = False
@@ -277,6 +278,7 @@ class DualDeckMixer:
         start_offset_a=0.0,
         start_offset_b=0.0,
         transition_at=None,
+        crossfade_start_at=None,
         crossfade_duration=8.0
     ):
 
@@ -331,7 +333,8 @@ class DualDeckMixer:
             raise ValueError("Track B offset exceeds duration.")
 
         transition_sample = None
-
+        crossfade_start_sample = None
+        loudness_position_b=None
         if transition_at is not None:
 
             if not np.isfinite(transition_at):
@@ -350,6 +353,36 @@ class DualDeckMixer:
                 raise ValueError(
                     "Transition time exceeds Track A duration."
                 )
+
+            if crossfade_start_at is None:
+                crossfade_start_at = transition_at
+
+            if not np.isfinite(crossfade_start_at):
+                raise ValueError("Invalid crossfade start time.")
+
+            if crossfade_start_at < start_offset_a:
+                raise ValueError(
+                    "Crossfade must not start before Track A starts."
+                )
+
+            if crossfade_start_at > transition_at:
+                raise ValueError(
+                    "Crossfade cannot start after the transition point."
+                )
+
+            crossfade_start_sample = int(
+                round(crossfade_start_at * self.sample_rate)
+            )
+
+            if crossfade_start_sample >= len(deck_a):
+                raise ValueError(
+                    "Crossfade start exceeds Track A duration."
+                )
+
+        elif crossfade_start_at is not None:
+            raise ValueError(
+                "Crossfade start requires a transition point."
+            )
                 # ==========================================
         # LOUDNESS MATCHING
         # ==========================================
@@ -358,25 +391,23 @@ class DualDeckMixer:
 # GAIN STAGING
 # ==========================================
 
-        loudness_info = {
-            "rms_a": 0.0,
-            "rms_b": 0.0,
-            "peak_a": 0.0,
-            "peak_b": 0.0,
-            "gain_a": 1.0,
-            "gain_b": 1.0
-        }
-
         if transition_sample is not None:
+            loudness_sample_b = (
+            position_b
+            if loudness_position_b is None
+            else int(round(
+                loudness_position_b * self.sample_rate
+            ))
+        )
 
-            loudness_info = self._calculate_loudness_match(
-                deck_a=deck_a,
-                deck_b=deck_b,
-                transition_sample=transition_sample,
-                position_b=position_b,
-                window_seconds=3.0,
-                target_peak=0.70
-            )
+        loudness_info = self._calculate_loudness_match(
+            deck_a=deck_a,
+            deck_b=deck_b,
+            transition_sample=transition_sample,
+            position_b=loudness_sample_b,
+            window_seconds=3.0,
+            target_peak=0.70
+        )
 
         print("\n--- GAIN STAGING ---")
         print(f"Track A RMS: {loudness_info['rms_a']:.5f}")
@@ -422,6 +453,8 @@ class DualDeckMixer:
 
             self._finished.clear()
 
+            self._transition_at_sample = transition_sample
+            self._crossfade_start_at_sample = crossfade_start_sample
             self._active = True
             self._stopping = False
 
@@ -452,7 +485,7 @@ class DualDeckMixer:
 
         with self._control_lock:
 
-            if self._transition_at_sample is None:
+            if self._crossfade_start_at_sample is None:
                 return
 
             if self._transition_triggered:
@@ -460,22 +493,20 @@ class DualDeckMixer:
 
             current_position = self._positions[0]
 
-            if current_position < self._transition_at_sample:
+            if current_position < self._crossfade_start_at_sample:
                 return
 
-            # Start Deck B.
             if self._positions[1] >= len(self._decks[1]):
 
                 self._deck_active[1] = False
                 self._transition_triggered = True
-                self._transition_at_sample = None
+                self._crossfade_start_at_sample = None
 
                 return
 
             self._deck_started[1] = True
             self._deck_active[1] = True
 
-            # Automatically start crossfade.
             self._ramp_start = self._crossfader
             self._ramp_target = 1.0
 
@@ -489,7 +520,7 @@ class DualDeckMixer:
                 self._crossfader = 1.0
 
             self._transition_triggered = True
-            self._transition_at_sample = None
+            self._crossfade_start_at_sample = None
 
     # ==========================================
     # START DECK
@@ -601,10 +632,12 @@ class DualDeckMixer:
             gain_a *= self._trim_gains[0]
             gain_b *= self._trim_gains[1]
             print(
-            f"\rA: {np.max(gain_a):.3f} | "
-            f"B: {np.max(gain_b):.3f}",
-            end="",
-            flush=True)
+                f"\rCrossfader: {values[-1]:.3f} | "
+                f"Deck A: {gain_a[-1]:.3f} | "
+                f"Deck B: {gain_b[-1]:.3f}",
+                end="",
+                flush=True
+            )
             return gain_a, gain_b
 
     # ==========================================
@@ -746,6 +779,8 @@ class DualDeckMixer:
         if not self._active:
             raise sd.CallbackStop
 
+        self._trigger_scheduled_transition()
+
         gain_a, gain_b = self._get_gain_curves(frames)
 
         gains = [gain_a, gain_b]
@@ -789,11 +824,25 @@ class DualDeckMixer:
             deck_chunk = deck[position:position + count]
 
             # Apply independent EQ to this deck.
+            raw_peak = float(np.max(np.abs(deck_chunk)))
+
             processed_chunk = self._eq_processors[index].process(
                 deck_chunk,
                 low_db=eq_gains[index]["low"],
                 mid_db=eq_gains[index]["mid"],
-                high_db=eq_gains[index]["high"])
+                high_db=eq_gains[index]["high"]
+            )
+
+            processed_peak = float(np.max(np.abs(processed_chunk)))
+
+            if raw_peak == 0 or processed_peak == 0:
+                print(
+                    f"\nAUDIO DEBUG | Deck {index + 1} | "
+                    f"Raw Peak: {raw_peak:.6f} | "
+                    f"Processed Peak: {processed_peak:.6f} | "
+                    f"Trim: {self._trim_gains[index]:.4f} | "
+                    f"Crossfade Gain: {gains[index][-1]:.4f}"
+                )
 
             # Apply crossfade and trim gains.
             outdata[:count] += (
@@ -928,7 +977,7 @@ class DualDeckMixer:
         with self._control_lock:
 
             self._decks = [None, None]
-
+            self._crossfade_start_at_sample = None
             self._positions = [0, 0]
 
             self._deck_started = [False, False]
